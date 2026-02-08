@@ -473,6 +473,8 @@ async function scheduled(
 }
 
 export default {
-  fetch: app.fetch,
+  async fetch(request, env, ctx) {
+    return app.fetch(request, env, ctx);
+  },
   scheduled,
 };
