@@ -11,6 +11,23 @@ export interface SyncResult {
   details?: string;
 }
 
+async function runCommand(
+  sandbox: Sandbox,
+  cmd: string,
+  timeoutMs: number,
+): Promise<{ stdout: string; stderr: string; status: string }> {
+  const proc = await sandbox.startProcess(cmd);
+  await waitForProcess(proc, timeoutMs);
+  const logs = await proc.getLogs();
+  // proc.status is a stale snapshot; get fresh status
+  const status = proc.getStatus ? await proc.getStatus() : proc.status;
+  return {
+    stdout: logs.stdout || '',
+    stderr: logs.stderr || '',
+    status,
+  };
+}
+
 /**
  * Sync OpenClaw config and workspace from container to R2 for persistence.
  *
@@ -20,38 +37,44 @@ export interface SyncResult {
  * 3. Runs rsync to copy config, workspace, and skills to R2
  * 4. Writes a timestamp file for tracking
  *
- * Syncs three directories:
+ * Syncs up to three directories:
  * - Config: /root/.openclaw/ (or /root/.clawdbot/) → R2:/openclaw/
- * - Workspace: /root/clawd/ → R2:/workspace/ (IDENTITY.md, MEMORY.md, memory/, assets/)
- * - Skills: /root/clawd/skills/ → R2:/skills/
- *
- * @param sandbox - The sandbox instance
- * @param env - Worker environment bindings
- * @returns SyncResult with success status and optional error details
+ * - Workspace: /root/clawd/ → R2:/workspace/ (if exists)
+ * - Skills: /root/clawd/skills/ → R2:/skills/ (if exists)
  */
-export async function syncToR2(sandbox: Sandbox, env: MoltbotEnv): Promise<SyncResult> {
-  // Check if R2 is configured
+export async function syncToR2(
+  sandbox: Sandbox,
+  env: MoltbotEnv,
+  pollIntervalMs: number = 2000,
+  maxPolls: number = 90,
+): Promise<SyncResult> {
   if (!env.R2_ACCESS_KEY_ID || !env.R2_SECRET_ACCESS_KEY || !env.CF_ACCOUNT_ID) {
     return { success: false, error: 'R2 storage is not configured' };
   }
 
-  // Mount R2 if not already mounted
   const mounted = await mountR2Storage(sandbox, env);
   if (!mounted) {
     return { success: false, error: 'Failed to mount R2 storage' };
   }
 
   // Determine which config directory exists
-  // Check new path first, fall back to legacy
-  // Use exit code (0 = exists) rather than stdout parsing to avoid log-flush races
-  let configDir = '/root/.openclaw';
+  // Use stdout-based detection: exitCode is unreliable (often undefined in sandbox API)
+  let configDir = '';
   try {
-    const checkNew = await sandbox.startProcess('test -f /root/.openclaw/openclaw.json');
-    await waitForProcess(checkNew, 5000);
-    if (checkNew.exitCode !== 0) {
-      const checkLegacy = await sandbox.startProcess('test -f /root/.clawdbot/clawdbot.json');
-      await waitForProcess(checkLegacy, 5000);
-      if (checkLegacy.exitCode === 0) {
+    const checkNew = await runCommand(
+      sandbox,
+      'test -f /root/.openclaw/openclaw.json && echo exists',
+      5000,
+    );
+    if (checkNew.stdout.includes('exists')) {
+      configDir = '/root/.openclaw';
+    } else {
+      const checkLegacy = await runCommand(
+        sandbox,
+        'test -f /root/.clawdbot/clawdbot.json && echo exists',
+        5000,
+      );
+      if (checkLegacy.stdout.includes('exists')) {
         configDir = '/root/.clawdbot';
       } else {
         return {
@@ -69,30 +92,20 @@ export async function syncToR2(sandbox: Sandbox, env: MoltbotEnv): Promise<SyncR
     };
   }
 
-  // Sync to the new openclaw/ R2 prefix (even if source is legacy .clawdbot)
-  // Also sync workspace directory (excluding skills since they're synced separately)
-  const syncCmd = `rsync -r --no-times --delete --exclude='*.lock' --exclude='*.log' --exclude='*.tmp' ${configDir}/ ${R2_MOUNT_PATH}/openclaw/ && rsync -r --no-times --delete --exclude='skills' /root/clawd/ ${R2_MOUNT_PATH}/workspace/ && rsync -r --no-times --delete /root/clawd/skills/ ${R2_MOUNT_PATH}/skills/ && date -Iseconds > ${R2_MOUNT_PATH}/.last-sync`;
+  // Run all sync steps as a single shell command with && chaining.
+  // The sandbox API's getStatus() returns 'running' indefinitely for shell
+  // commands, so we can't wait on process status. Instead, start the command
+  // and poll for the timestamp file (written as the last step in the chain).
+  // Exclude .git dirs (workspace/.git/ has 50+ hook files, each slow over s3fs).
+  const syncCmd = [
+    `rsync -r --no-times --delete --exclude='*.lock' --exclude='*.log' --exclude='*.tmp' --exclude='.git' ${configDir}/ ${R2_MOUNT_PATH}/openclaw/`,
+    `([ -d /root/clawd ] && rsync -r --no-times --delete --exclude='skills' --exclude='.git' /root/clawd/ ${R2_MOUNT_PATH}/workspace/ || true)`,
+    `([ -d /root/clawd/skills ] && rsync -r --no-times --delete /root/clawd/skills/ ${R2_MOUNT_PATH}/skills/ || true)`,
+    `date -Iseconds > ${R2_MOUNT_PATH}/.last-sync`,
+  ].join(' && ');
 
   try {
-    const proc = await sandbox.startProcess(syncCmd);
-    await waitForProcess(proc, 30000); // 30 second timeout for sync
-
-    // Check for success by reading the timestamp file
-    const timestampProc = await sandbox.startProcess(`cat ${R2_MOUNT_PATH}/.last-sync`);
-    await waitForProcess(timestampProc, 5000);
-    const timestampLogs = await timestampProc.getLogs();
-    const lastSync = timestampLogs.stdout?.trim();
-
-    if (lastSync && lastSync.match(/^\d{4}-\d{2}-\d{2}/)) {
-      return { success: true, lastSync };
-    } else {
-      const logs = await proc.getLogs();
-      return {
-        success: false,
-        error: 'Sync failed',
-        details: logs.stderr || logs.stdout || 'No timestamp file created',
-      };
-    }
+    await sandbox.startProcess(syncCmd);
   } catch (err) {
     return {
       success: false,
@@ -100,4 +113,24 @@ export async function syncToR2(sandbox: Sandbox, env: MoltbotEnv): Promise<SyncR
       details: err instanceof Error ? err.message : 'Unknown error',
     };
   }
+
+  // Poll for the timestamp file to appear (proves the entire && chain completed)
+  for (let i = 0; i < maxPolls; i++) {
+    // eslint-disable-next-line no-await-in-loop -- intentional sequential polling
+    await new Promise((r) => setTimeout(r, pollIntervalMs));
+    try {
+      const ts = await runCommand(sandbox, `cat ${R2_MOUNT_PATH}/.last-sync`, 10000); // eslint-disable-line no-await-in-loop -- intentional sequential polling
+      const lastSync = ts.stdout.trim();
+      if (lastSync && lastSync.match(/^\d{4}-\d{2}-\d{2}/)) {
+        return { success: true, lastSync };
+      }
+    } catch {
+      // cat failed, keep polling
+    }
+  }
+  return {
+    success: false,
+    error: 'Sync timed out',
+    details: 'Timestamp file not created within 3 minutes',
+  };
 }
