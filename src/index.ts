@@ -463,7 +463,10 @@ async function scheduled(
   }
 
   console.log('[cron] Starting backup sync to R2...');
-  const result = await syncToR2(sandbox, env);
+  // Use short polling to stay within the scheduled handler's time limit.
+  // The default 3-minute poll would exceed the Worker's 30s CPU limit,
+  // throw an exception, and reset the Durable Object (killing the container).
+  const result = await syncToR2(sandbox, env, 2000, 12);
 
   if (result.success) {
     console.log('[cron] Backup sync completed successfully at', result.lastSync);
